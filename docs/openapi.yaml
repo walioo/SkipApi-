@@ -1,0 +1,557 @@
+openapi: 3.0.3
+info:
+  title: skip-bridge bridge-api
+  version: 0.1.0
+  description: |
+    bridge-api（Go 标准库）对接 Skip API 的后端桥服务。
+
+    对外提供：
+    - meta：资产列表、venue 列表
+    - quote：路线与报价（基于 Skip `v2/fungible/route`）
+    - route：生成可签名交易（基于 Skip `v2/fungible/route` + `v2/fungible/msgs`）
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: Health
+    description: 健康检查
+  - name: Meta
+    description: 元数据（资产、venues）
+  - name: Quote
+    description: 报价/路线（不生成可签名交易）
+  - name: Route
+    description: 生成可签名交易并支持按 route_id 查询
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: 健康检查
+      operationId: healthz
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthzResponse"
+
+  /v1/meta:
+    get:
+      tags: [Meta]
+      summary: 获取资产与 venues 元数据
+      operationId: getMeta
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetaResponse"
+        "502":
+          description: Skip API 不可用（冷启动且无缓存）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+  /v1/quote:
+    post:
+      tags: [Quote]
+      summary: 获取报价/路线（不生成可签名交易）
+      operationId: postQuote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuoteRequest"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuoteResponse"
+        "400":
+          description: JSON 解析失败或参数不合法
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "422":
+          description: Skip 业务拒绝（4xx，包含价格保护等）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Skip 触发限流（429）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "502":
+          description: Skip 调用失败（5xx 或网络错误）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+  /v1/route:
+    post:
+      tags: [Route]
+      summary: 生成可签名交易（route → msgs）
+      operationId: postRoute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RouteRequest"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteResponse"
+        "400":
+          description: JSON 解析失败或参数不合法（含缺少 required_chain_addresses 对应地址）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "422":
+          description: Skip 业务拒绝或策略拒绝（例如强制 1 次签名）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Skip 触发限流（429）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "502":
+          description: Skip 调用失败（5xx 或网络错误）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+  /v1/route/{route_id}:
+    get:
+      tags: [Route]
+      summary: 按 route_id 查询路由记录（含 skip_route 与 skip_msgs）
+      operationId: getRouteByID
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteRecord"
+        "400":
+          description: route_id 缺失
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 未找到
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "500":
+          description: 存储查询失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+components:
+  schemas:
+    ApiError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: 机器可读错误码（例如 BAD_JSON / SKIP_ROUTE_REJECTED）
+        message:
+          type: string
+          description: 可读错误信息
+
+    HealthzResponse:
+      type: object
+      required: [ok, name, time]
+      properties:
+        ok:
+          type: boolean
+        name:
+          type: string
+          example: bridge-api
+        time:
+          type: string
+          format: date-time
+
+    MetaResponse:
+      type: object
+      required: [assets, venues, stale, cached_at]
+      properties:
+        assets:
+          $ref: "#/components/schemas/AssetsResponse"
+        venues:
+          $ref: "#/components/schemas/VenuesResponse"
+        stale:
+          type: boolean
+          description: Skip 临时不可用时是否返回了缓存数据
+        cached_at:
+          type: string
+          format: date-time
+
+    QuoteRequest:
+      type: object
+      required:
+        - source_asset_chain_id
+        - source_asset_denom
+        - dest_asset_chain_id
+        - dest_asset_denom
+        - amount_in
+      properties:
+        source_asset_chain_id:
+          type: string
+        source_asset_denom:
+          type: string
+        dest_asset_chain_id:
+          type: string
+        dest_asset_denom:
+          type: string
+        amount_in:
+          type: string
+          description: 数量（字符串，避免大整数精度问题）
+
+    QuoteResponse:
+      type: object
+      required: [skip_route, one_tx_supported]
+      properties:
+        skip_route:
+          $ref: "#/components/schemas/SkipRouteResponse"
+        one_tx_supported:
+          type: boolean
+          description: 在 BRIDGE_REQUIRE_ONE_TX=true 时，若 skip_route.txs_required>1 则为 false
+
+    RouteRequest:
+      type: object
+      required:
+        - source_asset_chain_id
+        - source_asset_denom
+        - dest_asset_chain_id
+        - dest_asset_denom
+        - amount_in
+        - chain_ids_to_addresses
+      properties:
+        source_asset_chain_id:
+          type: string
+        source_asset_denom:
+          type: string
+        dest_asset_chain_id:
+          type: string
+        dest_asset_denom:
+          type: string
+        amount_in:
+          type: string
+        chain_ids_to_addresses:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            每条链对应的地址。必须覆盖 skip_route.required_chain_addresses（可能包含中间链）。
+        slippage_tolerance_percent:
+          type: string
+          description: 可选；不传则使用 BRIDGE_DEFAULT_SLIPPAGE_TOLERANCE_PERCENT
+
+    RouteResponse:
+      type: object
+      required: [route_id, created_at, skip_route, skip_msgs]
+      properties:
+        route_id:
+          type: string
+          example: r_0123456789abcdef0123456789abcdef
+        created_at:
+          type: string
+          format: date-time
+        skip_route:
+          $ref: "#/components/schemas/SkipRouteResponse"
+        skip_msgs:
+          $ref: "#/components/schemas/MsgsResponse"
+
+    RouteRecord:
+      type: object
+      required:
+        - route_id
+        - created_at
+        - source_asset_chain_id
+        - source_asset_denom
+        - dest_asset_chain_id
+        - dest_asset_denom
+        - amount_in
+        - slippage_tolerance_percent
+        - skip_route
+        - skip_msgs
+      properties:
+        route_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        source_asset_chain_id:
+          type: string
+        source_asset_denom:
+          type: string
+        dest_asset_chain_id:
+          type: string
+        dest_asset_denom:
+          type: string
+        amount_in:
+          type: string
+        slippage_tolerance_percent:
+          type: string
+        skip_route:
+          $ref: "#/components/schemas/SkipRouteResponse"
+        skip_msgs:
+          $ref: "#/components/schemas/MsgsResponse"
+
+    # --- Skip types (透传/对齐 internal/skipclient/types.go) ---
+
+    AssetsResponse:
+      type: object
+      required: [chain_to_assets_map]
+      properties:
+        chain_to_assets_map:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ChainAssets"
+
+    ChainAssets:
+      type: object
+      required: [assets]
+      properties:
+        assets:
+          type: array
+          items:
+            $ref: "#/components/schemas/Asset"
+
+    Asset:
+      type: object
+      required: [denom, chain_id]
+      properties:
+        denom:
+          type: string
+        chain_id:
+          type: string
+        origin_denom:
+          type: string
+        origin_chain_id:
+          type: string
+        trace:
+          type: string
+        is_cw20:
+          type: boolean
+        is_evm:
+          type: boolean
+        is_svm:
+          type: boolean
+        symbol:
+          type: string
+        name:
+          type: string
+        logo_uri:
+          type: string
+        decimals:
+          type: integer
+          format: int32
+        description:
+          type: string
+        coingecko_id:
+          type: string
+        recommended_symbol:
+          type: string
+
+    VenuesResponse:
+      type: object
+      required: [venues]
+      properties:
+        venues:
+          type: array
+          items:
+            $ref: "#/components/schemas/Venue"
+
+    Venue:
+      type: object
+      required: [name, chain_id, logo_uri]
+      properties:
+        name:
+          type: string
+        chain_id:
+          type: string
+        logo_uri:
+          type: string
+
+    SkipRouteResponse:
+      type: object
+      required:
+        - source_asset_denom
+        - source_asset_chain_id
+        - dest_asset_denom
+        - dest_asset_chain_id
+        - amount_in
+        - amount_out
+        - operations
+      properties:
+        source_asset_denom:
+          type: string
+        source_asset_chain_id:
+          type: string
+        dest_asset_denom:
+          type: string
+        dest_asset_chain_id:
+          type: string
+        amount_in:
+          type: string
+        amount_out:
+          type: string
+        estimated_amount_out:
+          type: string
+        estimated_fees:
+          type: object
+          additionalProperties: true
+        estimated_route_duration_seconds:
+          type: integer
+          format: int64
+        operations:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Skip 透传字段（结构由 Skip 定义）
+        required_chain_addresses:
+          type: array
+          items:
+            type: string
+        txs_required:
+          type: integer
+          format: int32
+        does_swap:
+          type: boolean
+        swap_venue:
+          $ref: "#/components/schemas/Venue"
+        swap_venues:
+          type: array
+          items:
+            $ref: "#/components/schemas/Venue"
+        chain_ids:
+          type: array
+          items:
+            type: string
+        swap_price_impact_percent:
+          type: string
+        usd_amount_in:
+          type: string
+        usd_amount_out:
+          type: string
+
+    MsgsResponse:
+      type: object
+      required: [msgs, txs]
+      properties:
+        estimated_fees:
+          type: object
+          additionalProperties: true
+        min_amount_out:
+          type: string
+        msgs:
+          type: array
+          items:
+            $ref: "#/components/schemas/MsgWrapper"
+        txs:
+          type: array
+          items:
+            $ref: "#/components/schemas/TxWrapper"
+
+    MsgWrapper:
+      type: object
+      required: [multi_chain_msg]
+      properties:
+        multi_chain_msg:
+          $ref: "#/components/schemas/MultiChainMsg"
+
+    MultiChainMsg:
+      type: object
+      required: [chain_id, path, msg, msg_type_url]
+      properties:
+        chain_id:
+          type: string
+        path:
+          type: array
+          items:
+            type: string
+        msg:
+          type: string
+          description: Skip 返回的 msg（JSON 字符串）
+        msg_type_url:
+          type: string
+
+    TxWrapper:
+      type: object
+      properties:
+        operations_indices:
+          type: array
+          items:
+            type: integer
+            format: int32
+        cosmos_tx:
+          $ref: "#/components/schemas/CosmosTx"
+        evm_tx:
+          type: object
+          additionalProperties: true
+        svm_tx:
+          type: object
+          additionalProperties: true
+
+    CosmosTx:
+      type: object
+      required: [chain_id, path, signer_address, msgs]
+      properties:
+        chain_id:
+          type: string
+        path:
+          type: array
+          items:
+            type: string
+        signer_address:
+          type: string
+        msgs:
+          type: array
+          items:
+            $ref: "#/components/schemas/CosmosMsg"
+
+    CosmosMsg:
+      type: object
+      required: [msg, msg_type_url]
+      properties:
+        msg:
+          type: string
+          description: Cosmos msg（JSON 字符串）
+        msg_type_url:
+          type: string
+
+
+

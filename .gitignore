@@ -1,0 +1,10 @@
+bin/
+dist/
+tmp/
+.DS_Store
+*.log
+*.exe
+*.out
+coverage.*
+
+
